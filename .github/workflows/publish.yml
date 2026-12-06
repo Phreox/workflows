@@ -1,6 +1,6 @@
 # Builds every channel of the apps and puts them into one release of https://github.com/Phreox/releases.
 #
-#   push of the main branch   ->  pre-release 1.0.0-dev.<8 chars of the commit>, channel dev; only one dev release exists at a time
+#   push of the master branch ->  pre-release 1.0.0-dev.<8 chars of the commit>, channel dev; only one dev release exists at a time
 #   tag 1.2.3                 ->  normal release, channel release (the stable app)
 #   tag 1.2.3-beta.N / -pre.N / -rc.N       ->  pre-release, channel beta
 #   tag 1.2.3-alpha.N / -pre.alpha.N        ->  pre-release, channel alpha

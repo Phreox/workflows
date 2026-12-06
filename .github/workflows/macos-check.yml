@@ -1,6 +1,6 @@
 # Does the Rust app compile on macOS? Started by hand while the macOS build is brought back; it only runs `cargo check` of the app (no release, no packaging).
 #
-#   gh workflow run macos-check -R Phreox/workflows -f ref=main
+#   gh workflow run macos-check -R Phreox/workflows -f ref=master
 #
 # Secret: SUBMODULES_TOKEN (read access to Phreox/frontend).
 name: macos-check
@@ -11,7 +11,7 @@ on:
       ref:
         description: "Branch, tag or commit of Phreox/frontend"
         required: true
-        default: main
+        default: master
 
 permissions:
   contents: read
