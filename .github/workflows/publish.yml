@@ -540,10 +540,10 @@ jobs:
       - name: Bundled opus.dll for Windows x64
         continue-on-error: true
         run: |
-          mkdir -p "$RUNNER_TEMP/natives"
-          # A relative name: tar of Windows takes "D:\a\_temp\file" for a file on a computer called D.
+          mkdir -p phreox-backend/target/natives
+          # Relative paths only: Git Bash tar on Windows misparses D:\... drive paths.
           "$RELEASE" download "${{ needs.plan.outputs.helpers }}" natives-windows-x64.tar.gz natives-windows-x64.tar.gz
-          tar -xzf natives-windows-x64.tar.gz -C "$RUNNER_TEMP/natives"
+          tar -xzf natives-windows-x64.tar.gz -C phreox-backend/target/natives
           rm natives-windows-x64.tar.gz
       - name: The native Rust backend
         run: cargo build --release --no-default-features --manifest-path phreox-backend/Cargo.toml
@@ -576,8 +576,8 @@ jobs:
       - name: Installer
         run: |
           opus_args=()
-          if [[ -f "$RUNNER_TEMP/natives/windows-x64/opus.dll" ]]; then
-            opus_args=(--opus "$RUNNER_TEMP/natives/windows-x64/opus.dll")
+          if [[ -f "phreox-backend/target/natives/windows-x64/opus.dll" ]]; then
+            opus_args=(--opus "phreox-backend/target/natives/windows-x64/opus.dll")
           fi
           bash phreox-frontend/scripts/platform-package-windows.sh --channel "${{ needs.plan.outputs.channel }}" --version "${{ needs.plan.outputs.version }}" \
             --binary phreox-frontend/target/release/phreox.exe --backend-bin phreox-backend/target/release/phreox-backend.exe "${opus_args[@]}" \

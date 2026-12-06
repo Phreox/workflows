@@ -46,10 +46,10 @@ jobs:
           token: ${{ secrets.SUBMODULES_TOKEN }}
       - name: The Windows build from the release
         run: |
-          mkdir -p "$RUNNER_TEMP/natives"
-          # A relative name: tar of Windows takes "D:\a\_temp\file" for a file on a computer called D.
+          mkdir -p phreox-backend/target/natives
+          # Relative paths only: Git Bash tar on Windows misparses D:\... drive paths.
           "$RELEASE" download "${{ inputs.release }}" natives-windows-x64.tar.gz natives-windows-x64.tar.gz
-          tar -xzf natives-windows-x64.tar.gz -C "$RUNNER_TEMP/natives"
+          tar -xzf natives-windows-x64.tar.gz -C phreox-backend/target/natives
           rm natives-windows-x64.tar.gz
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -60,5 +60,5 @@ jobs:
         env:
           PHREOX_REQUIRE_NATIVES: "1"
         run: |
-          export PHREOX_NATIVE_OPUS="$(cygpath -w "$RUNNER_TEMP/natives/windows-x64/opus.dll")"
+          export PHREOX_NATIVE_OPUS="$(cygpath -w "$(pwd)/phreox-backend/target/natives/windows-x64/opus.dll")"
           cargo test --manifest-path phreox-backend/Cargo.toml --no-default-features --lib opus_ffi::tests::required_native_opus_passes_probe -- --nocapture
