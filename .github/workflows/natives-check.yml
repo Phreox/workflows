@@ -1,5 +1,5 @@
-# The check of the Windows libopus and PortAudio: it loads them the way the app does, on a real Windows machine. It runs next to the
-# desktop jobs (which do not wait for it): the release does not wait for it either, a failure only shows here.
+# The check of the Windows libopus build: loads opus.dll the way the Rust backend does, on a real Windows machine. It runs next to
+# the desktop jobs (which do not wait for it): the release does not wait for it either, a failure only shows here.
 #
 # Called by publish.yml after the natives build, with the same inputs.
 name: natives-check
@@ -28,8 +28,6 @@ env:
   RELEASE: ${{ github.workspace }}/scripts/release.sh
 
 jobs:
-  # Loads the Windows build the way the app does (NativeLoader, foreign function API) on a real Windows machine. It does not hold the release back: if it fails, the job is red
-  # and the DLLs are still in the jar, which is no worse than having no sound library there at all.
   windows-check:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -48,15 +46,19 @@ jobs:
           token: ${{ secrets.SUBMODULES_TOKEN }}
       - name: The Windows build from the release
         run: |
-          mkdir -p phreox-backend/src/main/resources/natives
+          mkdir -p "$RUNNER_TEMP/natives"
           # A relative name: tar of Windows takes "D:\a\_temp\file" for a file on a computer called D.
           "$RELEASE" download "${{ inputs.release }}" natives-windows-x64.tar.gz natives-windows-x64.tar.gz
-          tar -xzf natives-windows-x64.tar.gz -C phreox-backend/src/main/resources/natives
+          tar -xzf natives-windows-x64.tar.gz -C "$RUNNER_TEMP/natives"
           rm natives-windows-x64.tar.gz
-      - uses: ./.github/actions/java
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          cache: "true"
+          cache-on-failure: true
+          workspaces: phreox/phreox-backend
       - name: Gate, opus.dll loads and passes the probe
         env:
           PHREOX_REQUIRE_NATIVES: "1"
-        run: mvn -B -q -pl phreox-backend -am test -Dtest=OpusNativeTest -Dsurefire.failIfNoSpecifiedTests=false
+        run: |
+          export PHREOX_NATIVE_OPUS="$(cygpath -w "$RUNNER_TEMP/natives/windows-x64/opus.dll")"
+          cargo test --manifest-path phreox-backend/Cargo.toml --no-default-features --lib opus_ffi::tests::required_native_opus_passes_probe -- --nocapture

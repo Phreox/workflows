@@ -17,7 +17,7 @@
 # Each channel is an app of its own (own id, name and data). Release, beta and alpha talk to the real services so their accounts are the same; dev has services of its own.
 # See phreox/phreox-app/channels.json and phreox/docs/RELEASES.md.
 #
-# The service, the backend and the web version are in the release too, as phreox-service-*.jar, phreox-backend-*.jar and phreox-web-*.tar.gz: the Pterodactyl eggs install and
+# The service, the backend and the web version are in the release too, as phreox-service-*.jar, phreox-backend-*-linux-*.tar.gz and phreox-web-*.tar.gz: the Pterodactyl eggs install and
 # update themselves from them. A failure of the Android or desktop build does not hold the release back, it only misses the file.
 #
 # Secrets of this repository: RELEASES_TOKEN (write access to the contents of Phreox/releases), SUBMODULES_TOKEN (read access to Phreox/phreox and its submodules),
@@ -163,14 +163,12 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
-      - uses: ./.github/actions/java
-        with:
-          cache: "true"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
           workspaces: |
+            phreox/phreox-backend
             phreox/phreox-frontend
             phreox/phreox-presence
             phreox/watchtogether
@@ -189,20 +187,15 @@ jobs:
           chmod +x "$RUNNER_TEMP/appimagetool.AppImage"
           printf '#!/bin/sh\nexec "%s" --appimage-extract-and-run "$@"\n' "$RUNNER_TEMP/appimagetool.AppImage" | sudo tee /usr/local/bin/appimagetool > /dev/null
           sudo chmod +x /usr/local/bin/appimagetool
-      - name: libopus and PortAudio of every platform
+      - name: Bundled libopus for Linux x64
         continue-on-error: true
         run: |
-          mkdir -p phreox-backend/src/main/resources/natives
-          for name in $("$RELEASE" names "${{ needs.plan.outputs.helpers }}" 'natives-*.tar.gz'); do
-            # A relative name: tar of Windows takes "D:\a\_temp\file" for a file on a computer called D.
-            "$RELEASE" download "${{ needs.plan.outputs.helpers }}" "$name" "$name"
-            tar -xzf "$name" -C phreox-backend/src/main/resources/natives
-            rm "$name"
-          done
-      - name: Backend jar and the Java runtime that ships with the app
-        run: |
-          mvn -B -q -pl phreox-backend -am -DskipTests package
-          bash phreox-frontend/scripts/platform-make-runtime.sh phreox-backend/target/phreox-backend.jar "$RUNNER_TEMP/jre"
+          mkdir -p "$RUNNER_TEMP/natives"
+          "$RELEASE" download "${{ needs.plan.outputs.helpers }}" natives-linux-x64.tar.gz natives-linux-x64.tar.gz
+          tar -xzf natives-linux-x64.tar.gz -C "$RUNNER_TEMP/natives"
+          rm natives-linux-x64.tar.gz
+      - name: The native Rust backend
+        run: cargo build --release --manifest-path phreox-backend/Cargo.toml
       - name: The presence helper
         run: cargo build --release --manifest-path phreox-presence/Cargo.toml
       - name: The helper for watching together
@@ -219,8 +212,12 @@ jobs:
         run: |
           # libdav1d (the AV1 decoder) is not on every desktop: it goes into the AppImage.
           export EXTRA_LIBS="$(ldd phreox-frontend/target/release/phreox | awk '/libdav1d/ {print $3}')"
+          opus_args=()
+          if [[ -f "$RUNNER_TEMP/natives/linux-x64/libopus.so.0" ]]; then
+            opus_args=(--opus "$RUNNER_TEMP/natives/linux-x64/libopus.so.0")
+          fi
           bash phreox-frontend/scripts/platform-package-linux.sh --channel "${{ needs.plan.outputs.channel }}" --version "${{ needs.plan.outputs.version }}" \
-            --binary phreox-frontend/target/release/phreox --jar phreox-backend/target/phreox-backend.jar --jre "$RUNNER_TEMP/jre" \
+            --binary phreox-frontend/target/release/phreox --backend-bin phreox-backend/target/release/phreox-backend "${opus_args[@]}" \
             --presence phreox-presence/target/release/phreox-presence --watch watchtogether/target/release/phreox-watchtogether --games phreox-presence/detectable.json \
             --icon phreox-frontend/crates/phreox-platform/assets/phreox-128.png --out "$RUNNER_TEMP/linux"
       - name: Into the release
@@ -354,9 +351,17 @@ jobs:
   backend:
     needs: [plan, natives]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
     env:
       GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+      CARGO_PROFILE_RELEASE_LTO: ${{ needs.plan.outputs.channel == 'dev' && 'off' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.plan.outputs.channel == 'dev' && '256' || '1' }}
     defaults:
       run:
         shell: bash
@@ -367,27 +372,35 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
-      - uses: ./.github/actions/java
+      - name: System libraries
+        uses: ./.github/actions/ubuntu-packages
         with:
-          cache: "true"
-      - name: libopus and PortAudio of every platform
+          packages: build-essential cmake pkg-config libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: phreox/phreox-backend
+      - name: Bundled libopus for Linux ${{ matrix.arch }}
         continue-on-error: true
         run: |
-          mkdir -p phreox-backend/src/main/resources/natives
-          for name in $("$RELEASE" names "${{ needs.plan.outputs.helpers }}" 'natives-*.tar.gz'); do
-            # A relative name: tar of Windows takes "D:\a\_temp\file" for a file on a computer called D.
-            "$RELEASE" download "${{ needs.plan.outputs.helpers }}" "$name" "$name"
-            tar -xzf "$name" -C phreox-backend/src/main/resources/natives
-            rm "$name"
-          done
-      - name: phreox-backend.jar
+          mkdir -p "$RUNNER_TEMP/natives"
+          "$RELEASE" download "${{ needs.plan.outputs.helpers }}" "natives-linux-${{ matrix.arch }}.tar.gz" "natives-linux-${{ matrix.arch }}.tar.gz"
+          tar -xzf "natives-linux-${{ matrix.arch }}.tar.gz" -C "$RUNNER_TEMP/natives"
+          rm "natives-linux-${{ matrix.arch }}.tar.gz"
+      - name: phreox-backend (headless Linux ${{ matrix.arch }})
         run: |
-          mvn -B -q -pl phreox-backend -am -DskipTests package
-          # The Pterodactyl egg "Phreox Backend" takes this file: phreox-backend-<channel>-<version>.jar
-          cp phreox-backend/target/phreox-backend.jar "$RUNNER_TEMP/phreox-backend-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.version }}.jar"
+          cargo build --release --no-default-features --manifest-path phreox-backend/Cargo.toml
+          mkdir -p "$RUNNER_TEMP/pack"
+          install -m 755 phreox-backend/target/release/phreox-backend "$RUNNER_TEMP/pack/phreox-backend"
+          if [[ -f "$RUNNER_TEMP/natives/linux-${{ matrix.arch }}/libopus.so.0" ]]; then
+            install -m 644 "$RUNNER_TEMP/natives/linux-${{ matrix.arch }}/libopus.so.0" "$RUNNER_TEMP/pack/libopus.so.0"
+          fi
+          # The Pterodactyl egg "Phreox Backend" takes this file: phreox-backend-<channel>-<version>-linux-<arch>.tar.gz
+          tar -czf "$RUNNER_TEMP/phreox-backend-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" -C "$RUNNER_TEMP/pack" .
       - name: Into the release
         run: |
-          "$RELEASE" upload "${{ needs.plan.outputs.release }}" "$RUNNER_TEMP"/phreox-backend-*.jar
+          "$RELEASE" upload "${{ needs.plan.outputs.release }}" "$RUNNER_TEMP"/phreox-backend-*-linux-${{ matrix.arch }}.tar.gz
 
 
   space:
@@ -478,14 +491,12 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
-      - uses: ./.github/actions/java
-        with:
-          cache: "true"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
           workspaces: |
+            phreox/phreox-backend
             phreox/phreox-frontend
             phreox/phreox-presence
             phreox/watchtogether
@@ -526,20 +537,16 @@ jobs:
         run: |
           echo "PKG_CONFIG_PATH=$(cygpath -m "$RUNNER_TEMP/dav1d")/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "SYSTEM_DEPS_DAV1D_LINK=static" >> "$GITHUB_ENV"
-      - name: libopus and PortAudio of every platform
+      - name: Bundled opus.dll for Windows x64
         continue-on-error: true
         run: |
-          mkdir -p phreox-backend/src/main/resources/natives
-          for name in $("$RELEASE" names "${{ needs.plan.outputs.helpers }}" 'natives-*.tar.gz'); do
-            # A relative name: tar of Windows takes "D:\a\_temp\file" for a file on a computer called D.
-            "$RELEASE" download "${{ needs.plan.outputs.helpers }}" "$name" "$name"
-            tar -xzf "$name" -C phreox-backend/src/main/resources/natives
-            rm "$name"
-          done
-      - name: Backend jar and the Java runtime that ships with the app
-        run: |
-          mvn -B -q -pl phreox-backend -am -DskipTests package
-          bash phreox-frontend/scripts/platform-make-runtime.sh phreox-backend/target/phreox-backend.jar "$RUNNER_TEMP/jre"
+          mkdir -p "$RUNNER_TEMP/natives"
+          # A relative name: tar of Windows takes "D:\a\_temp\file" for a file on a computer called D.
+          "$RELEASE" download "${{ needs.plan.outputs.helpers }}" natives-windows-x64.tar.gz natives-windows-x64.tar.gz
+          tar -xzf natives-windows-x64.tar.gz -C "$RUNNER_TEMP/natives"
+          rm natives-windows-x64.tar.gz
+      - name: The native Rust backend
+        run: cargo build --release --no-default-features --manifest-path phreox-backend/Cargo.toml
       - name: The presence helper
         run: cargo build --release --manifest-path phreox-presence/Cargo.toml
       - name: The helper for watching together
@@ -568,8 +575,12 @@ jobs:
           pwsh -NoProfile -File "$(cygpath -w "$RUNNER_TEMP/check-signature.ps1")" -Target "$(cygpath -w "$RUNNER_TEMP/vc_redist.x64.exe")"
       - name: Installer
         run: |
+          opus_args=()
+          if [[ -f "$RUNNER_TEMP/natives/windows-x64/opus.dll" ]]; then
+            opus_args=(--opus "$RUNNER_TEMP/natives/windows-x64/opus.dll")
+          fi
           bash phreox-frontend/scripts/platform-package-windows.sh --channel "${{ needs.plan.outputs.channel }}" --version "${{ needs.plan.outputs.version }}" \
-            --binary phreox-frontend/target/release/phreox.exe --jar phreox-backend/target/phreox-backend.jar --jre "$RUNNER_TEMP/jre" \
+            --binary phreox-frontend/target/release/phreox.exe --backend-bin phreox-backend/target/release/phreox-backend.exe "${opus_args[@]}" \
             --presence phreox-presence/target/release/phreox-presence.exe --watch watchtogether/target/release/phreox-watchtogether.exe --games phreox-presence/detectable.json --out "$RUNNER_TEMP/win" \
             --vcredist "$RUNNER_TEMP/vc_redist.x64.exe"
       - name: Into the release
@@ -598,14 +609,12 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
-      - uses: ./.github/actions/java
-        with:
-          cache: "true"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
           workspaces: |
+            phreox/phreox-backend
             phreox/phreox-frontend
             phreox/phreox-presence
             phreox/watchtogether
@@ -618,20 +627,15 @@ jobs:
           bash scripts/build-dav1d.sh "$RUNNER_TEMP/dav1d"
           echo "PKG_CONFIG_PATH=$RUNNER_TEMP/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "SYSTEM_DEPS_DAV1D_LINK=static" >> "$GITHUB_ENV"
-      - name: libopus and PortAudio of every platform
+      - name: Bundled libopus for macOS arm64
         continue-on-error: true
         run: |
-          mkdir -p phreox-backend/src/main/resources/natives
-          for name in $("$RELEASE" names "${{ needs.plan.outputs.helpers }}" 'natives-*.tar.gz'); do
-            # A relative name: tar of Windows takes "D:\a\_temp\file" for a file on a computer called D.
-            "$RELEASE" download "${{ needs.plan.outputs.helpers }}" "$name" "$name"
-            tar -xzf "$name" -C phreox-backend/src/main/resources/natives
-            rm "$name"
-          done
-      - name: Backend jar and the Java runtime that ships with the app
-        run: |
-          mvn -B -q -pl phreox-backend -am -DskipTests package
-          bash phreox-frontend/scripts/platform-make-runtime.sh phreox-backend/target/phreox-backend.jar "$RUNNER_TEMP/jre"
+          mkdir -p "$RUNNER_TEMP/natives"
+          "$RELEASE" download "${{ needs.plan.outputs.helpers }}" natives-macos-arm64.tar.gz natives-macos-arm64.tar.gz
+          tar -xzf natives-macos-arm64.tar.gz -C "$RUNNER_TEMP/natives"
+          rm natives-macos-arm64.tar.gz
+      - name: The native Rust backend
+        run: cargo build --release --no-default-features --manifest-path phreox-backend/Cargo.toml
       - name: The presence helper
         run: cargo build --release --manifest-path phreox-presence/Cargo.toml
       - name: The helper for watching together
@@ -645,8 +649,12 @@ jobs:
         run: cargo build --release -p phreox-app --no-default-features --features cpu-renderer
       - name: Disk image
         run: |
+          opus_args=()
+          if [[ -f "$RUNNER_TEMP/natives/macos-arm64/libopus.0.dylib" ]]; then
+            opus_args=(--opus "$RUNNER_TEMP/natives/macos-arm64/libopus.0.dylib")
+          fi
           bash phreox-frontend/scripts/platform-package-macos.sh --channel "${{ needs.plan.outputs.channel }}" --version "${{ needs.plan.outputs.version }}" \
-            --binary phreox-frontend/target/release/phreox --jar phreox-backend/target/phreox-backend.jar --jre "$RUNNER_TEMP/jre" \
+            --binary phreox-frontend/target/release/phreox --backend-bin phreox-backend/target/release/phreox-backend "${opus_args[@]}" \
             --presence phreox-presence/target/release/phreox-presence --watch watchtogether/target/release/phreox-watchtogether --games phreox-presence/detectable.json \
             --icon phreox-frontend/crates/phreox-style/assets/phreox-logo-transparent.png --out "$RUNNER_TEMP/mac"
       - name: Into the release

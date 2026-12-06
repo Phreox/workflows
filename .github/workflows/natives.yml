@@ -1,15 +1,14 @@
-# libopus 1.6.1 (our own build with DRED, OSCE and QEXT), PortAudio 19.7 and libphreox_mls (the OpenMLS core of the end-to-end encrypted chats) for every platform, for the
-# backend of the apps and, on Linux, the service (phreox/phreox-backend/natives/build.sh and native/build-windows.sh). Windows and macOS have no audio library of their
-# own, so without them the voice engine says that no voice chat is possible there; without libphreox_mls no chat can be sent or read anywhere.
+# libopus 1.6.1 (our own build with DRED, OSCE and QEXT) for every platform, and libphreox_mls on Linux for phreox-service
+# (phreox/phreox-backend/native/build-unix.sh and native/build-windows.sh). phreox-backend itself links phreox-mls statically
+# as an rlib and uses cpal for audio (no PortAudio needed).
 #
-# No artifacts: every build is a file of the draft release (natives-<os>-<arch>.tar.gz); the jobs that build the backend take them from there, and the job that publishes
-# the release removes them again.
+# No artifacts: every build is a file of the draft release (natives-<os>-<arch>.tar.gz); the jobs that build the desktop apps,
+# the standalone backend, and the service take them from there, and the finish job removes the helper draft at the end.
 #
-#   - Linux and macOS are built on their own runners (macOS x64 is cross built on an arm64 machine).
-#   - Windows is cross built on Linux with MinGW-w64; natives-check.yml loads it on a Windows runner with the real backend code.
+#   - Linux and macOS are built on their own runners.
+#   - Windows is cross built on Linux with MinGW-w64; natives-check.yml loads opus.dll on a Windows runner with the real backend.
 #
-# Every build is checked by the probe test of the backend (OpusNativeTest with PHREOX_REQUIRE_NATIVES=1). A platform that fails is left out and says so in its job; it does not
-# stop the release (continue-on-error): the jar just goes without the natives of that platform.
+# Every build is checked by the Rust Opus probe test (`required_native_opus_passes_probe` with PHREOX_REQUIRE_NATIVES=1).
 name: natives
 
 on:
@@ -36,7 +35,6 @@ permissions:
   contents: read
 
 env:
-  # Downloads of packages answer 5xx now and then: every client tries more often than its default.
   NPM_CONFIG_FETCH_RETRIES: "6"
   NPM_CONFIG_FETCH_RETRY_MINTIMEOUT: "5000"
   NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT: "60000"
@@ -50,9 +48,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, name: linux, arch: x64 }
-          - { os: ubuntu-24.04-arm, name: linux, arch: arm64 }
-          - { os: macos-26, name: macos, arch: arm64 }
+          - { os: ubuntu-latest, name: linux, arch: x64, opus: libopus.so.0 }
+          - { os: ubuntu-24.04-arm, name: linux, arch: arm64, opus: libopus.so.0 }
+          - { os: macos-26, name: macos, arch: arm64, opus: libopus.0.dylib }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     continue-on-error: true
@@ -68,25 +66,28 @@ jobs:
         with:
           sha: ${{ inputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
-      - name: ALSA headers
+      - name: Build tools and ALSA headers
         if: matrix.name == 'linux'
         uses: ./.github/actions/ubuntu-packages
         with:
-          packages: libasound2-dev cmake
-      # Rust for libphreox_mls (pure Rust, nothing else to install).
+          packages: build-essential libasound2-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build libopus, PortAudio and libphreox_mls
-        run: bash phreox-backend/natives/build.sh "${{ matrix.name }}" "${{ matrix.arch }}"
-      - uses: ./.github/actions/java
+      - uses: Swatinem/rust-cache@v2
         with:
-          cache: "true"
+          cache-on-failure: true
+          workspaces: |
+            phreox/phreox-backend
+            phreox/phreox-backend/native/phreox-mls
+      - name: Build libopus (and libphreox_mls on Linux)
+        run: bash phreox-backend/native/build-unix.sh "${{ matrix.name }}" "${{ matrix.arch }}"
       - name: Gate, the built libopus loads and passes the probe
         env:
           PHREOX_REQUIRE_NATIVES: "1"
-        run: mvn -B -q -pl phreox-backend -am test -Dtest=OpusNativeTest -Dsurefire.failIfNoSpecifiedTests=false
+          PHREOX_NATIVE_OPUS: ${{ github.workspace }}/phreox/phreox-backend/target/natives/${{ matrix.name }}-${{ matrix.arch }}/${{ matrix.opus }}
+        run: cargo test --manifest-path phreox-backend/Cargo.toml --no-default-features --lib opus_ffi::tests::required_native_opus_passes_probe -- --nocapture
       - name: Into the release
         run: |
-          tar -czf "$RUNNER_TEMP/natives-${{ matrix.name }}-${{ matrix.arch }}.tar.gz" -C phreox-backend/src/main/resources/natives "${{ matrix.name }}-${{ matrix.arch }}"
+          tar -czf "$RUNNER_TEMP/natives-${{ matrix.name }}-${{ matrix.arch }}.tar.gz" -C phreox-backend/target/natives "${{ matrix.name }}-${{ matrix.arch }}"
           "$RELEASE" upload "${{ inputs.release }}" "$RUNNER_TEMP/natives-${{ matrix.name }}-${{ matrix.arch }}.tar.gz"
 
   windows:
@@ -112,14 +113,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
-      # The script checks that the DLLs import system DLLs only and export what the backend binds; no Wine here, the Windows job below really loads them.
-      - name: Build opus.dll, portaudio.dll and phreox_mls.dll
+      - name: Build opus.dll (and Windows natives)
         env:
           SKIP_WINE: "1"
+          OUT_DIR: ${{ github.workspace }}/phreox/phreox-backend/target/natives/windows-x64
           # The MinGW of Ubuntu uses the old C runtime (msvcrt.dll, which every Windows has) instead of the Universal CRT the script is made for.
           ALLOWED_DLLS: '^(KERNEL32|USER32|WINMM|ole32|msvcrt|api-ms-win-crt-[a-z0-9-]+)\.dll$'
         run: bash phreox-backend/native/build-windows.sh
       - name: Into the release
         run: |
-          tar -czf "$RUNNER_TEMP/natives-windows-x64.tar.gz" -C phreox-backend/src/main/resources/natives windows-x64
+          tar -czf "$RUNNER_TEMP/natives-windows-x64.tar.gz" -C phreox-backend/target/natives windows-x64
           "$RELEASE" upload "${{ inputs.release }}" "$RUNNER_TEMP/natives-windows-x64.tar.gz"
