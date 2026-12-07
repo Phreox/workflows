@@ -8,22 +8,51 @@
 set -euo pipefail
 
 VERSION="1.5.1"
-SHA256="401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21"
-URL="https://downloads.videolan.org/pub/videolan/dav1d/${VERSION}/dav1d-${VERSION}.tar.xz"
+SOURCES=(
+    "https://github.com/videolan/dav1d/archive/refs/tags/${VERSION}.tar.gz|fa635e2bdb25147b1384007c83e15de44c589582bb3b9a53fc1579cb9d74b695|dav1d.tar.gz"
+    "https://download.videolan.org/pub/videolan/dav1d/${VERSION}/dav1d-${VERSION}.tar.xz|401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21|dav1d.tar.xz"
+    "https://downloads.videolan.org/pub/videolan/dav1d/${VERSION}/dav1d-${VERSION}.tar.xz|401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21|dav1d.tar.xz"
+)
 
 prefix="${1:?usage: build-dav1d.sh <prefix>}"
 work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
 python="$(command -v python3 || command -v python)"
 
 # A path that the compiler of the platform understands (C:/... on Windows, the same everywhere else).
 native() { if command -v cygpath >/dev/null; then cygpath -m "$1"; else echo "$1"; fi; }
 
-# The server drops a connection now and then, and a file that is not the pinned one is refused.
-curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors --retry-connrefused --connect-timeout 20 -o "$work/dav1d.tar.xz" "$URL"
-echo "$SHA256  $work/dav1d.tar.xz" | (sha256sum -c - || shasum -a 256 -c -)
+verify_sha256() {
+    local expected="$1"
+    local file="$2"
+    if command -v sha256sum >/dev/null; then
+        echo "${expected}  ${file}" | sha256sum -c -
+    else
+        echo "${expected}  ${file}" | shasum -a 256 -c -
+    fi
+}
 
-# Python unpacks the .xz on every platform; the tar of a Windows runner may not.
-"$python" -c "import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2])" "$(native "$work/dav1d.tar.xz")" "$(native "$work")"
+# Try official mirrors in order; every mirror is verified against its pinned SHA-256.
+archive=""
+for entry in "${SOURCES[@]}"; do
+    IFS='|' read -r url expected filename <<<"$entry"
+    candidate="$work/$filename"
+    if curl -fsSL --retry 3 --retry-delay 3 --retry-all-errors --retry-connrefused --connect-timeout 20 -o "$candidate" "$url"; then
+        if verify_sha256 "$expected" "$candidate"; then
+            archive="$candidate"
+            break
+        fi
+        rm -f "$candidate"
+    fi
+done
+
+if [[ -z "$archive" ]]; then
+    echo "Failed to download and verify dav1d ${VERSION} from all mirrors." >&2
+    exit 1
+fi
+
+# Python unpacks .tar.gz and .tar.xz on every platform; the tar of a Windows runner may not.
+"$python" -c "import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2])" "$(native "$archive")" "$(native "$work")"
 
 cd "$work/dav1d-$VERSION"
 # On Windows the library is built with the static C runtime, the same one the app is linked with (its .cargo config says +crt-static).

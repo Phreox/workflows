@@ -621,10 +621,18 @@ jobs:
       - name: Tools of the build
         # The packaging scripts use bash 4 (${name,,}); the one of macOS is 3.2.
         run: brew install --quiet bash pkg-config meson ninja
+      - name: dav1d cache
+        id: dav1d
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dav1d
+          key: dav1d-macos-${{ hashFiles('scripts/build-dav1d.sh') }}
       - name: dav1d (the AV1 decoder, part of the executable)
+        if: steps.dav1d.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}
+        run: bash scripts/build-dav1d.sh "$RUNNER_TEMP/dav1d"
+      - name: dav1d paths
         run: |
-          bash scripts/build-dav1d.sh "$RUNNER_TEMP/dav1d"
           echo "PKG_CONFIG_PATH=$RUNNER_TEMP/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "SYSTEM_DEPS_DAV1D_LINK=static" >> "$GITHUB_ENV"
       - name: Bundled libopus for macOS arm64

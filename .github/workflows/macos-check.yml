@@ -37,9 +37,17 @@ jobs:
           workspaces: frontend
       - name: Tools of the build
         run: brew install --quiet pkg-config meson ninja
+      - name: dav1d cache
+        id: dav1d
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dav1d
+          key: dav1d-macos-${{ hashFiles('scripts/build-dav1d.sh') }}
       - name: dav1d (the AV1 decoder, part of the executable)
+        if: steps.dav1d.outputs.cache-hit != 'true'
+        run: bash scripts/build-dav1d.sh "$RUNNER_TEMP/dav1d"
+      - name: dav1d paths
         run: |
-          bash scripts/build-dav1d.sh "$RUNNER_TEMP/dav1d"
           echo "PKG_CONFIG_PATH=$RUNNER_TEMP/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "SYSTEM_DEPS_DAV1D_LINK=static" >> "$GITHUB_ENV"
       - name: cargo check of the app
