@@ -7,11 +7,11 @@
 # Needs meson, ninja and a C compiler (on Windows the one of Visual Studio, in the environment of its developer prompt); on x86 also nasm.
 set -euo pipefail
 
-VERSION="1.5.1"
+VERSION="1.5.5"
 SOURCES=(
-    "https://github.com/videolan/dav1d/archive/refs/tags/${VERSION}.tar.gz|fa635e2bdb25147b1384007c83e15de44c589582bb3b9a53fc1579cb9d74b695|dav1d.tar.gz"
-    "https://download.videolan.org/pub/videolan/dav1d/${VERSION}/dav1d-${VERSION}.tar.xz|401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21|dav1d.tar.xz"
-    "https://downloads.videolan.org/pub/videolan/dav1d/${VERSION}/dav1d-${VERSION}.tar.xz|401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21|dav1d.tar.xz"
+    "https://github.com/videolan/dav1d/archive/refs/tags/${VERSION}.tar.gz|76ad07ab121d68407b64a6f50f540c90ca0b066d178bdc9adbea14acf4ce25a9|dav1d.tar.gz"
+    "https://download.videolan.org/pub/videolan/dav1d/${VERSION}/dav1d-${VERSION}.tar.xz|ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e|dav1d.tar.xz"
+    "https://downloads.videolan.org/pub/videolan/dav1d/${VERSION}/dav1d-${VERSION}.tar.xz|ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e|dav1d.tar.xz"
 )
 
 prefix="${1:?usage: build-dav1d.sh <prefix>}"
