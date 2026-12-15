@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Drop third-party runner repositories (e.g. packages.microsoft.com) so their outages cannot break Ubuntu package installs.
+if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+  sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+fi
+
 # GitHub's Azure mirror can fail independently of the public Ubuntu mirrors.
 if [[ $(dpkg --print-architecture) == amd64 ]]; then
   sudo sed -i 's|mirror+file:/etc/apt/apt-mirrors.txt|https://archive.ubuntu.com/ubuntu|g; s|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources

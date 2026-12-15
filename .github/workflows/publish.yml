@@ -250,6 +250,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Android build packages
+        uses: ./.github/actions/ubuntu-packages
+        with:
+          packages: ninja-build cmake pkg-config
       - name: Android and native build tools
         run: |
           rustup update stable
@@ -261,8 +265,6 @@ jobs:
           "$sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
           python3 -m venv /tmp/android-tools
           /tmp/android-tools/bin/pip install meson==1.12.1
-          sudo apt-get update
-          sudo apt-get install -y ninja-build cmake pkg-config
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
