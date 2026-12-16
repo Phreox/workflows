@@ -44,6 +44,7 @@ jobs:
         with:
           sha: ${{ inputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-backend
       - name: The Windows build from the release
         run: |
           mkdir -p phreox-backend/target/natives
@@ -51,14 +52,13 @@ jobs:
           "$RELEASE" download "${{ inputs.release }}" natives-windows-x64.tar.gz natives-windows-x64.tar.gz
           tar -xzf natives-windows-x64.tar.gz -C phreox-backend/target/natives
           rm natives-windows-x64.tar.gz
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          workspaces: phreox/phreox-backend
+      - uses: ilammy/msvc-dev-cmd@v1
       - name: Gate, opus.dll loads and passes the probe
-        env:
-          PHREOX_REQUIRE_NATIVES: "1"
+        shell: pwsh
         run: |
-          export PHREOX_NATIVE_OPUS="$(cygpath -w "$(pwd)/phreox-backend/target/natives/windows-x64/opus.dll")"
-          cargo test --manifest-path phreox-backend/Cargo.toml --no-default-features --lib opus_ffi::tests::required_native_opus_passes_probe -- --nocapture
+          $probe = Join-Path $env:RUNNER_TEMP "opusprobe.exe"
+          $obj = Join-Path $env:RUNNER_TEMP "opusprobe.obj"
+          cl /nologo /O2 /D_USE_MATH_DEFINES phreox-backend\native\windows-smoke\opusprobe.c "/Fe:$probe" "/Fo:$obj"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $probe "phreox-backend\target\natives\windows-x64\opus.dll"
+          exit $LASTEXITCODE

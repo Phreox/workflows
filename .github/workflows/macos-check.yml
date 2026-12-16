@@ -18,6 +18,12 @@ permissions:
 
 env:
   CARGO_NET_RETRY: "8"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   check:
@@ -32,17 +38,32 @@ jobs:
           token: ${{ secrets.SUBMODULES_TOKEN }}
           path: frontend
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
+          key: macos-check
           workspaces: frontend
-      - name: Tools of the build
-        run: brew install --quiet pkg-config meson ninja
       - name: dav1d cache
         id: dav1d
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/dav1d
           key: dav1d-macos-${{ hashFiles('scripts/build-dav1d.sh') }}
+      - name: Tools of the build
+        run: |
+          pkgs=()
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            pkgs+=(pkg-config)
+          fi
+          if [[ "${{ steps.dav1d.outputs.cache-hit }}" != "true" ]]; then
+            for tool in meson ninja; do
+              command -v "$tool" >/dev/null 2>&1 || pkgs+=("$tool")
+            done
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
+            brew install --quiet "${pkgs[@]}"
+          fi
       - name: dav1d (the AV1 decoder, part of the executable)
         if: steps.dav1d.outputs.cache-hit != 'true'
         run: bash scripts/build-dav1d.sh "$RUNNER_TEMP/dav1d"

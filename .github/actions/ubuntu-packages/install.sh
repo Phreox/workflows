@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+read -r -a packages <<< "$PACKAGES"
+missing=()
+for pkg in "${packages[@]}"; do
+  if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+    missing+=("$pkg")
+  fi
+done
+
+if (( ${#missing[@]} == 0 )); then
+  echo "All requested Ubuntu packages are already installed: ${packages[*]}"
+  exit 0
+fi
+
+echo "Installing missing Ubuntu packages: ${missing[*]}"
+
 # Drop third-party runner repositories (e.g. packages.microsoft.com) so their outages cannot break Ubuntu package installs.
 if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
   sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
@@ -27,5 +42,4 @@ fi
 # apt-get update normally succeeds even when its indexes could not be fetched.
 options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
 sudo apt-get "${options[@]}" -o APT::Update::Error-Mode=any update
-read -r -a packages <<< "$PACKAGES"
-sudo apt-get "${options[@]}" install -y --no-install-recommends "${packages[@]}"
+sudo apt-get "${options[@]}" install -y --no-install-recommends "${missing[@]}"

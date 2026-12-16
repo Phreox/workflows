@@ -8,7 +8,7 @@
 #   - Linux and macOS are built on their own runners.
 #   - Windows is cross built on Linux with MinGW-w64; natives-check.yml loads opus.dll on a Windows runner with the real backend.
 #
-# Every build is checked by the Rust Opus probe test (`required_native_opus_passes_probe` with PHREOX_REQUIRE_NATIVES=1).
+# Every build is checked by the fast C Opus probe (unix-smoke/opusprobe.c on Linux/macOS, windows-smoke/opusprobe.c in natives-check.yml).
 name: natives
 
 on:
@@ -66,25 +66,37 @@ jobs:
         with:
           sha: ${{ inputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
-      - name: Build tools and ALSA headers
-        if: matrix.name == 'linux'
+          submodules: phreox-backend
+      - name: Natives cache
+        id: natives-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/phreox-backend/target/natives/${{ matrix.name }}-${{ matrix.arch }}
+          key: natives-${{ matrix.name }}-${{ matrix.arch }}-${{ hashFiles('phreox/phreox-backend/native/**') }}
+      - name: Build tools
+        if: matrix.name == 'linux' && steps.natives-cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/ubuntu-packages
         with:
-          packages: build-essential libasound2-dev pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          packages: build-essential pkg-config
+      - if: matrix.name == 'linux' && steps.natives-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: matrix.name == 'linux' && steps.natives-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          workspaces: |
-            phreox/phreox-backend
-            phreox/phreox-backend/native/phreox-mls
+          key: natives-mls
+          workspaces: phreox/phreox-backend/native/phreox-mls
       - name: Build libopus (and libphreox_mls on Linux)
+        if: steps.natives-cache.outputs.cache-hit != 'true'
         run: bash phreox-backend/native/build-unix.sh "${{ matrix.name }}" "${{ matrix.arch }}"
       - name: Gate, the built libopus loads and passes the probe
-        env:
-          PHREOX_REQUIRE_NATIVES: "1"
-          PHREOX_NATIVE_OPUS: ${{ github.workspace }}/phreox/phreox-backend/target/natives/${{ matrix.name }}-${{ matrix.arch }}/${{ matrix.opus }}
-        run: cargo test --manifest-path phreox-backend/Cargo.toml --no-default-features --lib opus_ffi::tests::required_native_opus_passes_probe -- --nocapture
+        run: |
+          libs=()
+          if [[ "${{ matrix.name }}" == "linux" ]]; then
+            libs+=(-ldl)
+          fi
+          cc -O2 phreox-backend/native/unix-smoke/opusprobe.c -o "$RUNNER_TEMP/opusprobe" "${libs[@]}"
+          "$RUNNER_TEMP/opusprobe" "phreox-backend/target/natives/${{ matrix.name }}-${{ matrix.arch }}/${{ matrix.opus }}"
       - name: Into the release
         run: |
           tar -czf "$RUNNER_TEMP/natives-${{ matrix.name }}-${{ matrix.arch }}.tar.gz" -C phreox-backend/target/natives "${{ matrix.name }}-${{ matrix.arch }}"
@@ -106,14 +118,20 @@ jobs:
         with:
           sha: ${{ inputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-backend
+      - name: Natives cache
+        id: natives-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/phreox-backend/target/natives/windows-x64
+          key: natives-windows-x64-${{ hashFiles('phreox/phreox-backend/native/**') }}
       - name: MinGW-w64
+        if: steps.natives-cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/ubuntu-packages
         with:
-          packages: mingw-w64 cmake ninja-build
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
-      - name: Build opus.dll (and Windows natives)
+          packages: mingw-w64
+      - name: Build opus.dll (Windows native)
+        if: steps.natives-cache.outputs.cache-hit != 'true'
         env:
           SKIP_WINE: "1"
           OUT_DIR: ${{ github.workspace }}/phreox/phreox-backend/target/natives/windows-x64

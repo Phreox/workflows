@@ -1,6 +1,6 @@
 name: source
 description: >
-  Puts the commit of Phreox/phreox that is built (and all its submodules) into ./phreox. The repository of the workflows has Phreox/phreox as a submodule of its own, but
+  Puts the commit of Phreox/phreox that is built (and the requested submodules) into ./phreox. The repository of the workflows has Phreox/phreox as a submodule of its own, but
   the commit that is built is the one that was pushed, not the one the pointer shows, so the submodule is moved to it.
 inputs:
   sha:
@@ -15,6 +15,11 @@ inputs:
       jobs that build the React app (web, Android, desktop) ask for react-legacy.
     required: false
     default: ""
+  submodules:
+    description: >
+      Space-separated list of submodule paths inside ./phreox to initialize (default "all" initializes every submodule).
+    required: false
+    default: "all"
 runs:
   using: composite
   steps:
@@ -23,6 +28,7 @@ runs:
         SHA: ${{ inputs.sha }}
         TOKEN: ${{ inputs.token }}
         FRONTEND_BRANCH: ${{ inputs.frontend-branch }}
+        SUBMODULES: ${{ inputs.submodules }}
       run: |
         if [[ -z "$TOKEN" ]]; then
           echo "::error::The secret SUBMODULES_TOKEN is not set in this repository. Phreox/phreox and its submodules are private: make a fine-grained token with 'Contents: read' on all of them (Phreox/phreox, docs, api, app, backend, frontend, presence, server-common, service, space, watchtogether) and add it under Settings > Secrets and variables > Actions."
@@ -31,13 +37,22 @@ runs:
 
         # Every repository of Phreox is read with the token, the submodules of the submodules too.
         git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/"
-        git submodule update --init phreox
-        git -C phreox fetch --no-tags origin "$SHA"
+        git submodule update --init --depth 1 phreox || git submodule update --init phreox
+        git -C phreox fetch --no-tags --depth 1 origin "$SHA" || git -C phreox fetch --no-tags origin "$SHA"
         git -C phreox checkout --force "$SHA"
-        git -C phreox submodule update --init --recursive
+
+        if [[ "$SUBMODULES" == "all" || -z "$SUBMODULES" ]]; then
+          git -C phreox submodule update --init --recursive --depth 1 --jobs 8 \
+            || git -C phreox submodule update --init --recursive --jobs 8
+        else
+          read -r -a sub_list <<< "$SUBMODULES"
+          git -C phreox submodule update --init --recursive --depth 1 --jobs 8 -- "${sub_list[@]}" \
+            || git -C phreox submodule update --init --recursive --jobs 8 -- "${sub_list[@]}"
+        fi
 
         if [[ -n "$FRONTEND_BRANCH" ]]; then
-          git -C phreox/phreox-frontend fetch --no-tags origin "$FRONTEND_BRANCH"
+          git -C phreox/phreox-frontend fetch --no-tags --depth 1 origin "$FRONTEND_BRANCH" \
+            || git -C phreox/phreox-frontend fetch --no-tags origin "$FRONTEND_BRANCH"
           git -C phreox/phreox-frontend checkout --force FETCH_HEAD
           echo "phreox-frontend: branch $FRONTEND_BRANCH, $(git -C phreox/phreox-frontend log --oneline -1)"
         fi

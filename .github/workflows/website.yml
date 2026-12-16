@@ -50,9 +50,6 @@ jobs:
       GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       - id: what
         shell: bash
         env:
@@ -69,8 +66,14 @@ jobs:
         with:
           sha: ${{ steps.what.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-frontend
           # The website imports the Markdown component of the React app, which is on this branch since the frontend repository is the Rust app.
           frontend-branch: react-legacy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: phreox/phreox-website/package-lock.json
       - id: draft
         shell: bash
         run: |

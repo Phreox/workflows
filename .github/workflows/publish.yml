@@ -72,9 +72,6 @@ jobs:
       helpers: ${{ steps.draft.outputs.helpers }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       # What is built: the push that was told about, or the branch or tag that was named by hand.
       - id: what
         shell: bash
@@ -90,17 +87,34 @@ jobs:
           [[ -n "$sha" ]] || sha="$(gh api "repos/Phreox/phreox/commits/$ref" --jq .sha)"
           [[ -n "$type" ]] || { [[ "$ref" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && type=tag || type=branch; }
           { echo "ref=$ref"; echo "type=$type"; echo "sha=$sha"; } | tee -a "$GITHUB_OUTPUT"
-      - uses: ./.github/actions/source
-        with:
-          sha: ${{ steps.what.outputs.sha }}
-          token: ${{ secrets.SUBMODULES_TOKEN }}
       - id: info
         shell: bash
         env:
           REF: ${{ steps.what.outputs.ref }}
         run: |
           if [[ "${{ steps.what.outputs.type }}" == tag ]]; then
-            node phreox/phreox-app/scripts/release-info.mjs "$REF" | tee -a "$GITHUB_OUTPUT"
+            # Mirrors phreox/phreox-app/scripts/release-info.mjs without needing Node or a submodule checkout.
+            name="${REF#refs/tags/}"
+            core='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+            num='(0|[1-9][0-9]*)'
+            if [[ "$name" =~ ^${core}$ ]]; then
+              channel=release; prerelease=false
+            elif [[ "$name" =~ ^${core}-(beta|pre|rc)\.${num}$ ]]; then
+              channel=beta; prerelease=true
+            elif [[ "$name" =~ ^${core}-(alpha|pre\.alpha)\.${num}$ ]]; then
+              channel=alpha; prerelease=true
+            elif [[ "$name" =~ ^${core}-dev\.[0-9a-f]{8}$ ]]; then
+              channel=dev; prerelease=true
+            else
+              echo "::error::\"$REF\" is not a release tag. Use X.Y.Z, X.Y.Z-beta.N, -pre.N, -rc.N, -alpha.N or -pre.alpha.N."
+              exit 1
+            fi
+            {
+              echo "tag=$name"
+              echo "version=$name"
+              echo "channel=$channel"
+              echo "prerelease=$prerelease"
+            } | tee -a "$GITHUB_OUTPUT"
           else
             short="${{ steps.what.outputs.sha }}"
             short="${short:0:8}"
@@ -152,6 +166,10 @@ jobs:
       # Dev builds come on every push: they skip the link-time optimisation and split the work over more units (faster; the release keeps its profile).
       CARGO_PROFILE_RELEASE_LTO: ${{ needs.plan.outputs.channel == 'dev' && 'off' || 'thin' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.plan.outputs.channel == 'dev' && '256' || '16' }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     defaults:
       run:
         shell: bash
@@ -163,27 +181,36 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-backend phreox-frontend phreox-presence watchtogether
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          key: ${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}
           workspaces: |
             phreox/phreox-backend
             phreox/phreox-frontend
-            phreox/phreox-presence
-            phreox/watchtogether
       - name: System libraries
         uses: ./.github/actions/ubuntu-packages
         with:
           packages: >-
-            build-essential cmake nasm pkg-config libfontconfig1-dev libfreetype-dev libasound2-dev
+            build-essential cmake nasm pkg-config mold libfontconfig1-dev libfreetype-dev libasound2-dev
             libxkbcommon-dev libwayland-dev libdbus-1-dev libgtk-3-dev libayatana-appindicator3-dev
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libdav1d-dev squashfs-tools desktop-file-utils
+      - name: appimagetool cache
+        id: appimagetool-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/appimagetool.AppImage
+          key: appimagetool-linux-x64-1.9.1
       - name: appimagetool
         run: |
-          # A pinned release of appimagetool (the SHA-256 is the digest GitHub lists for release 1.9.1). The runner has no FUSE, so the tool unpacks itself.
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/appimagetool.AppImage" https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
-          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $RUNNER_TEMP/appimagetool.AppImage" | sha256sum -c -
+          if [[ "${{ steps.appimagetool-cache.outputs.cache-hit }}" != "true" ]]; then
+            # A pinned release of appimagetool (the SHA-256 is the digest GitHub lists for release 1.9.1). The runner has no FUSE, so the tool unpacks itself.
+            curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/appimagetool.AppImage" https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+            echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $RUNNER_TEMP/appimagetool.AppImage" | sha256sum -c -
+          fi
           chmod +x "$RUNNER_TEMP/appimagetool.AppImage"
           printf '#!/bin/sh\nexec "%s" --appimage-extract-and-run "$@"\n' "$RUNNER_TEMP/appimagetool.AppImage" | sudo tee /usr/local/bin/appimagetool > /dev/null
           sudo chmod +x /usr/local/bin/appimagetool
@@ -196,9 +223,23 @@ jobs:
           rm natives-linux-x64.tar.gz
       - name: The native Rust backend
         run: cargo build --release --manifest-path phreox-backend/Cargo.toml
+      - name: Presence helper cache
+        id: presence-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/phreox-presence/target/release/phreox-presence
+          key: presence-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}-${{ hashFiles('phreox/phreox-presence/**') }}
       - name: The presence helper
+        if: steps.presence-cache.outputs.cache-hit != 'true'
         run: cargo build --release --manifest-path phreox-presence/Cargo.toml
+      - name: Watch-together helper cache
+        id: watchtogether-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/watchtogether/target/release/phreox-watchtogether
+          key: watchtogether-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}-${{ hashFiles('phreox/watchtogether/**') }}
       - name: The helper for watching together
+        if: steps.watchtogether-cache.outputs.cache-hit != 'true'
         run: cargo build --release --manifest-path watchtogether/Cargo.toml
       - name: The app of the channel
         working-directory: phreox/phreox-frontend
@@ -235,6 +276,9 @@ jobs:
       # Dev builds come on every push: they skip the link-time optimisation and split the work over more units (faster; the release keeps its profile).
       CARGO_PROFILE_RELEASE_LTO: ${{ needs.plan.outputs.channel == 'dev' && 'off' || 'thin' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.plan.outputs.channel == 'dev' && '256' || '16' }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
     defaults:
       run:
         shell: bash
@@ -246,29 +290,54 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-frontend phreox-backend
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - name: Android build packages
         uses: ./.github/actions/ubuntu-packages
         with:
           packages: ninja-build cmake pkg-config
-      - name: Android and native build tools
+      - name: Android environment
+        run: echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
+      - name: Android SDK cache
+        id: android-sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/platforms/android-36
+            ${{ env.ANDROID_HOME }}/build-tools/36.0.0
+            ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+            ${{ env.ANDROID_HOME }}/licenses
+          key: android-sdk-36-36.0.0-ndk-28.2.13676358
+      - name: Install Android SDK components
+        if: steps.android-sdk.outputs.cache-hit != 'true'
         run: |
-          rustup update stable
-          rustup default stable
-          rustup target add aarch64-linux-android
           # The runner has the SDK but not its tools on the PATH: take sdkmanager from the SDK and accept the licences first.
           sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)"
           yes | "$sdkmanager" --licenses > /dev/null || true
           "$sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
-          python3 -m venv /tmp/android-tools
-          /tmp/android-tools/bin/pip install meson==1.12.1
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          key: ${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}
           workspaces: phreox/phreox-frontend
+      - name: Android dav1d cache
+        id: android-dav1d
+        uses: actions/cache@v4
+        with:
+          path: phreox/phreox-frontend/target/android-deps/arm64-v8a
+          key: dav1d-android-arm64-${{ hashFiles('phreox/phreox-frontend/scripts/android-dav1d.sh') }}
+      - name: Android dav1d build tools (meson)
+        if: steps.android-dav1d.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv /tmp/android-tools
+          /tmp/android-tools/bin/pip install meson==1.12.1
       # The Gradle dependencies come from the cache: Maven Central answers runners that ask too often with 429 (Too Many Requests).
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -303,7 +372,7 @@ jobs:
           # The version code grows with every run, so a newer build installs over an older one (GitHub expressions have no arithmetic).
           export PHREOX_VERSION_CODE=$((100000 + GITHUB_RUN_NUMBER))
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
-          PATH="/tmp/android-tools/bin:$PATH" bash scripts/android-build.sh
+          PATH="/tmp/android-tools/bin:$PATH" bash scripts/android-build.sh -I "$GITHUB_WORKSPACE/scripts/gradle-mirror.gradle"
           cp android/app/build/outputs/apk/release/app-release.apk \
             "$RUNNER_TEMP/phreox-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.version }}-android-arm64.apk"
       - name: Into the release
@@ -326,6 +395,7 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-api phreox-server-common phreox-service phreox-space
       - uses: ./.github/actions/java
         with:
           cache: "true"
@@ -341,7 +411,7 @@ jobs:
           done
       - name: phreox-service.jar
         run: |
-          mvn -B -q -pl phreox-service -am -DskipTests package
+          mvn -B -q -T 1C -pl phreox-service -am -Dmaven.test.skip=true package
           unzip -l phreox-service/target/phreox-service.jar | grep -q 'natives/linux-x64/libphreox_mls.so' || { echo "::error::the service jar has no libphreox_mls"; exit 1; }
           # The Pterodactyl egg and its supervisor take this file: phreox-service-<channel>-<version>.jar
           cp phreox-service/target/phreox-service.jar "$RUNNER_TEMP/phreox-service-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.version }}.jar"
@@ -363,7 +433,11 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
       CARGO_PROFILE_RELEASE_LTO: ${{ needs.plan.outputs.channel == 'dev' && 'off' || 'thin' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.plan.outputs.channel == 'dev' && '256' || '1' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.plan.outputs.channel == 'dev' && '256' || '16' }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     defaults:
       run:
         shell: bash
@@ -374,14 +448,17 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-backend phreox-frontend
       - name: System libraries
         uses: ./.github/actions/ubuntu-packages
         with:
-          packages: build-essential cmake pkg-config libasound2-dev
+          packages: build-essential cmake pkg-config libasound2-dev mold
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          key: ${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}
           workspaces: phreox/phreox-backend
       - name: Bundled libopus for Linux ${{ matrix.arch }}
         continue-on-error: true
@@ -420,12 +497,13 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-api phreox-server-common phreox-service phreox-space
       - uses: ./.github/actions/java
         with:
           cache: "true"
       - name: phreox-space.jar
         run: |
-          mvn -B -q -pl phreox-space -am -DskipTests package
+          mvn -B -q -T 1C -pl phreox-space -am -Dmaven.test.skip=true package
           cp phreox-space/target/phreox-space.jar "$RUNNER_TEMP/phreox-space-${{ needs.plan.outputs.channel }}-${{ needs.plan.outputs.version }}.jar"
       - name: Into the release
         run: |
@@ -437,6 +515,13 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+      CARGO_PROFILE_RELEASE_LTO: ${{ needs.plan.outputs.channel == 'dev' && 'off' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.plan.outputs.channel == 'dev' && '256' || '16' }}
+      CARGO_PROFILE_WASM_RELEASE_LTO: ${{ needs.plan.outputs.channel == 'dev' && 'off' || 'thin' }}
+      CARGO_PROFILE_WASM_RELEASE_CODEGEN_UNITS: ${{ needs.plan.outputs.channel == 'dev' && '256' || '16' }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
     defaults:
       run:
         shell: bash
@@ -447,18 +532,31 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-frontend
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
+          key: ${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}
           workspaces: phreox/phreox-frontend
+      - name: dx cache
+        id: dx-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dx-bin
+          key: dx-linux-x64-v0.8.0-alpha.3
       - name: dx (Dioxus CLI)
         run: |
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/dx.tar.gz" https://github.com/DioxusLabs/dioxus/releases/download/v0.8.0-alpha.3/dx-x86_64-unknown-linux-gnu.tar.gz
-          echo "3b0983eb645dedd812e408055704bf0ecf90c05bade7a443cf64cfc6d13526db  $RUNNER_TEMP/dx.tar.gz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/dx-bin"
-          tar -xzf "$RUNNER_TEMP/dx.tar.gz" -C "$RUNNER_TEMP/dx-bin"
+          if [[ "${{ steps.dx-cache.outputs.cache-hit }}" != "true" ]]; then
+            curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/dx.tar.gz" https://github.com/DioxusLabs/dioxus/releases/download/v0.8.0-alpha.3/dx-x86_64-unknown-linux-gnu.tar.gz
+            echo "3b0983eb645dedd812e408055704bf0ecf90c05bade7a443cf64cfc6d13526db  $RUNNER_TEMP/dx.tar.gz" | sha256sum -c -
+            mkdir -p "$RUNNER_TEMP/dx-bin"
+            tar -xzf "$RUNNER_TEMP/dx.tar.gz" -C "$RUNNER_TEMP/dx-bin"
+            rm -f "$RUNNER_TEMP/dx.tar.gz"
+          fi
           echo "$RUNNER_TEMP/dx-bin" >> "$GITHUB_PATH"
       - name: Build
         run: |
@@ -483,6 +581,9 @@ jobs:
       # Dev builds come on every push: they skip the link-time optimisation and split the work over more units (faster; the release keeps its profile).
       CARGO_PROFILE_RELEASE_LTO: ${{ needs.plan.outputs.channel == 'dev' && 'off' || 'thin' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.plan.outputs.channel == 'dev' && '256' || '16' }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
     defaults:
       run:
         shell: bash
@@ -493,36 +594,30 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-backend phreox-frontend phreox-presence watchtogether
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          key: ${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}
           workspaces: |
             phreox/phreox-backend
             phreox/phreox-frontend
-            phreox/phreox-presence
-            phreox/watchtogether
       # The compiler and the linker of Visual Studio in this shell: meson (dav1d) and cargo (openh264) both look for them.
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: The linker of Visual Studio, not the one of Git
+      - name: Linker setup (MSVC + lld-link when available)
         # bash of Git has a link.exe of its own (the GNU one, for hard links) in front of the linker of Visual Studio in the PATH: meson and cargo would take it.
-        run: rm -f /usr/bin/link.exe
-      - name: Tools of the build (pkg-config, meson, NSIS with its WinShell plugin)
         run: |
-          # pkg-config comes from PyPI (pkgconf, pinned): Chocolatey's pkgconfiglite has no checksum and is refused since late 2026.
-          choco install -y --no-progress nsis nasm
-          pip install meson ninja pkgconf==3.0.7.post0
-          pkgconf="$(python -c 'import shutil; print(shutil.which("pkgconf"))')"
-          [[ -n "$pkgconf" && "$pkgconf" != None ]] || { echo "::error::pkgconf was not installed"; exit 1; }
-          cp "$pkgconf" "$(dirname "$pkgconf")/pkg-config.exe"
-          echo "PKG_CONFIG=$pkgconf" >> "$GITHUB_ENV"
-          echo "C:\\Program Files (x86)\\NSIS" >> "$GITHUB_PATH"
-          echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH"
-
-          # The installer sets the application id of its shortcut with the WinShell plugin, which NSIS does not ship (a pinned download).
-          curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/WinShell.zip" https://nsis.sourceforge.io/mediawiki/images/5/54/WinShell.zip
-          echo "34e111f8aacf64c540d848fd06b9d6f3e2c10cb825ec9329a01d1141973e749b  $RUNNER_TEMP/WinShell.zip" | sha256sum -c -
-          python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$(cygpath -m "$RUNNER_TEMP/WinShell.zip")" "C:/Program Files (x86)/NSIS"
+          rm -f /usr/bin/link.exe
+          if [[ -d "/c/Program Files/LLVM/bin" ]]; then
+            echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+            export PATH="/c/Program Files/LLVM/bin:$PATH"
+          fi
+          if command -v lld-link >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+            echo "Using lld-link: $(command -v lld-link)"
+          fi
       # dav1d takes about two minutes to build; the key is the script, which pins the version and the flags.
       - name: dav1d cache
         id: dav1d
@@ -530,6 +625,43 @@ jobs:
         with:
           path: ${{ runner.temp }}/dav1d
           key: dav1d-windows-${{ hashFiles('scripts/build-dav1d.sh') }}
+      - name: WinShell cache
+        id: winshell
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/WinShell.zip
+          key: winshell-34e111f8aacf64c5
+      - name: Tools of the build (pkg-config, NSIS with its WinShell plugin, and dav1d tools on miss)
+        run: |
+          choco_pkgs=()
+          if [[ ! -x "/c/Program Files (x86)/NSIS/makensis.exe" ]]; then
+            choco_pkgs+=(nsis)
+          fi
+          pip_pkgs=(pkgconf==3.0.7.post0)
+          if [[ "${{ steps.dav1d.outputs.cache-hit }}" != "true" ]]; then
+            choco_pkgs+=(nasm)
+            pip_pkgs+=(meson ninja)
+          fi
+          if (( ${#choco_pkgs[@]} > 0 )); then
+            choco install -y --no-progress "${choco_pkgs[@]}"
+          fi
+          # pkg-config comes from PyPI (pkgconf, pinned): Chocolatey's pkgconfiglite has no checksum and is refused since late 2026.
+          pip install --quiet "${pip_pkgs[@]}"
+          pkgconf="$(python -c 'import shutil; print(shutil.which("pkgconf"))')"
+          [[ -n "$pkgconf" && "$pkgconf" != None ]] || { echo "::error::pkgconf was not installed"; exit 1; }
+          cp "$pkgconf" "$(dirname "$pkgconf")/pkg-config.exe"
+          echo "PKG_CONFIG=$pkgconf" >> "$GITHUB_ENV"
+          echo "C:\\Program Files (x86)\\NSIS" >> "$GITHUB_PATH"
+          if [[ "${{ steps.dav1d.outputs.cache-hit }}" != "true" ]]; then
+            echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH"
+          fi
+
+          # The installer sets the application id of its shortcut with the WinShell plugin, which NSIS does not ship (a pinned download).
+          if [[ "${{ steps.winshell.outputs.cache-hit }}" != "true" ]]; then
+            curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/WinShell.zip" https://nsis.sourceforge.io/mediawiki/images/5/54/WinShell.zip
+            echo "34e111f8aacf64c540d848fd06b9d6f3e2c10cb825ec9329a01d1141973e749b  $RUNNER_TEMP/WinShell.zip" | sha256sum -c -
+          fi
+          python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$(cygpath -m "$RUNNER_TEMP/WinShell.zip")" "C:/Program Files (x86)/NSIS"
       - name: dav1d (the AV1 decoder, part of the executable)
         if: steps.dav1d.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}
@@ -549,9 +681,23 @@ jobs:
           rm natives-windows-x64.tar.gz
       - name: The native Rust backend
         run: cargo build --release --no-default-features --manifest-path phreox-backend/Cargo.toml
+      - name: Presence helper cache
+        id: presence-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/phreox-presence/target/release/phreox-presence.exe
+          key: presence-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}-${{ hashFiles('phreox/phreox-presence/**') }}
       - name: The presence helper
+        if: steps.presence-cache.outputs.cache-hit != 'true'
         run: cargo build --release --manifest-path phreox-presence/Cargo.toml
+      - name: Watch-together helper cache
+        id: watchtogether-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/watchtogether/target/release/phreox-watchtogether.exe
+          key: watchtogether-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}-${{ hashFiles('phreox/watchtogether/**') }}
       - name: The helper for watching together
+        if: steps.watchtogether-cache.outputs.cache-hit != 'true'
         run: cargo build --release --manifest-path watchtogether/Cargo.toml
       - name: The app of the channel
         working-directory: phreox/phreox-frontend
@@ -563,7 +709,14 @@ jobs:
         # Windows and macOS leave GStreamer out (the crate says so); the decoders of the app itself (OpenH264, dav1d) are enough.
         run: cargo build --release -p phreox-app --no-default-features --features cpu-renderer
       # The Visual C++ runtime for the installer. Microsoft's own link; the file must carry Microsoft's signature, otherwise the build stops.
+      - name: Visual C++ runtime cache
+        id: vcredist
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vc_redist.x64.exe
+          key: vcredist-vs17-x64
       - name: Visual C++ runtime download
+        if: steps.vcredist.outputs.cache-hit != 'true'
         run: |
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/vc_redist.x64.exe" https://aka.ms/vs/17/release/vc_redist.x64.exe
           cat > "$RUNNER_TEMP/check-signature.ps1" <<'EOF'
@@ -576,6 +729,8 @@ jobs:
           EOF
           pwsh -NoProfile -File "$(cygpath -w "$RUNNER_TEMP/check-signature.ps1")" -Target "$(cygpath -w "$RUNNER_TEMP/vc_redist.x64.exe")"
       - name: Installer
+        env:
+          PHREOX_FAST_COMPRESS: ${{ needs.plan.outputs.channel == 'dev' && '1' || '0' }}
         run: |
           opus_args=()
           if [[ -f "phreox-backend/target/natives/windows-x64/opus.dll" ]]; then
@@ -601,6 +756,12 @@ jobs:
       # Dev builds come on every push: they skip the link-time optimisation and split the work over more units (faster; the release keeps its profile).
       CARGO_PROFILE_RELEASE_LTO: ${{ needs.plan.outputs.channel == 'dev' && 'off' || 'thin' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.plan.outputs.channel == 'dev' && '256' || '16' }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
     defaults:
       run:
         shell: bash
@@ -611,24 +772,36 @@ jobs:
         with:
           sha: ${{ needs.plan.outputs.sha }}
           token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-backend phreox-frontend phreox-presence watchtogether
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          key: ${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}
           workspaces: |
             phreox/phreox-backend
             phreox/phreox-frontend
-            phreox/phreox-presence
-            phreox/watchtogether
-      - name: Tools of the build
-        # The packaging scripts use bash 4 (${name,,}); the one of macOS is 3.2.
-        run: brew install --quiet bash pkg-config meson ninja
       - name: dav1d cache
         id: dav1d
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/dav1d
           key: dav1d-macos-${{ hashFiles('scripts/build-dav1d.sh') }}
+      - name: Tools of the build
+        run: |
+          pkgs=()
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            pkgs+=(pkg-config)
+          fi
+          if [[ "${{ steps.dav1d.outputs.cache-hit }}" != "true" ]]; then
+            for tool in meson ninja; do
+              command -v "$tool" >/dev/null 2>&1 || pkgs+=("$tool")
+            done
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
+            brew install --quiet "${pkgs[@]}"
+          fi
       - name: dav1d (the AV1 decoder, part of the executable)
         if: steps.dav1d.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}
@@ -646,9 +819,23 @@ jobs:
           rm natives-macos-arm64.tar.gz
       - name: The native Rust backend
         run: cargo build --release --no-default-features --manifest-path phreox-backend/Cargo.toml
+      - name: Presence helper cache
+        id: presence-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/phreox-presence/target/release/phreox-presence
+          key: presence-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}-${{ hashFiles('phreox/phreox-presence/**') }}
       - name: The presence helper
+        if: steps.presence-cache.outputs.cache-hit != 'true'
         run: cargo build --release --manifest-path phreox-presence/Cargo.toml
+      - name: Watch-together helper cache
+        id: watchtogether-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/watchtogether/target/release/phreox-watchtogether
+          key: watchtogether-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}-${{ hashFiles('phreox/watchtogether/**') }}
       - name: The helper for watching together
+        if: steps.watchtogether-cache.outputs.cache-hit != 'true'
         run: cargo build --release --manifest-path watchtogether/Cargo.toml
       - name: The app of the channel
         working-directory: phreox/phreox-frontend
@@ -658,6 +845,8 @@ jobs:
           PHREOX_UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
         run: cargo build --release -p phreox-app --no-default-features --features cpu-renderer
       - name: Disk image
+        env:
+          PHREOX_FAST_DMG: ${{ needs.plan.outputs.channel == 'dev' && '1' || '0' }}
         run: |
           opus_args=()
           if [[ -f "$RUNNER_TEMP/natives/macos-arm64/libopus.0.dylib" ]]; then
