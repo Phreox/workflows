@@ -9,8 +9,9 @@
 # (./phreox) and builds the commit it was told about. Run by hand (Actions > publish > Run workflow) it builds the branch or tag you name.
 #
 # NO ARTIFACTS: nothing built is kept in the run. The release is made as a DRAFT first and every job puts its files straight into it (scripts/release.sh). The draft is
-# published as soon as the quick parts are in it (service, backend, space node, web); the Android app and the desktop apps (AppImage, exe, dmg) are added to the release one after
-# the other when they are done, and SHA256SUMS is written again each time. The apps look at the release for the file of their system, so one that is not there yet is simply not offered yet.
+# published as soon as the quick parts are in it (service, backend, space node, web); the Android app and the desktop apps (AppImage, exe) are added to the release one after
+# the other when they are done, and SHA256SUMS is written again each time. macOS (.dmg and its libopus) runs independently in publish-mac.yml so nothing here waits on a macOS runner.
+# The apps look at the release for the file of their system, so one that is not there yet is simply not offered yet.
 # What one job needs of another (the libopus and PortAudio builds) is in a second draft that nobody sees and that is thrown away at the end, so the release has nothing but its files.
 # A run that fails or is cancelled throws its drafts away.
 #
@@ -746,122 +747,6 @@ jobs:
           "$RELEASE" refresh-checksums "${{ needs.plan.outputs.release }}"
 
 
-  desktop-mac:
-    needs: [plan, natives]
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: macos-26
-    timeout-minutes: 90
-    env:
-      GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-      # Dev builds come on every push: they skip the link-time optimisation and split the work over more units (faster; the release keeps its profile).
-      CARGO_PROFILE_RELEASE_LTO: ${{ needs.plan.outputs.channel == 'dev' && 'off' || 'thin' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.plan.outputs.channel == 'dev' && '256' || '16' }}
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      CARGO_INCREMENTAL: "0"
-    defaults:
-      run:
-        shell: bash
-        working-directory: phreox
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/source
-        with:
-          sha: ${{ needs.plan.outputs.sha }}
-          token: ${{ secrets.SUBMODULES_TOKEN }}
-          submodules: phreox-backend phreox-frontend phreox-presence watchtogether
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: mozilla-actions/sccache-action@v0.0.9
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          key: ${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}
-          workspaces: |
-            phreox/phreox-backend
-            phreox/phreox-frontend
-      - name: dav1d cache
-        id: dav1d
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/dav1d
-          key: dav1d-macos-${{ hashFiles('scripts/build-dav1d.sh') }}
-      - name: Tools of the build
-        run: |
-          pkgs=()
-          if ! command -v pkg-config >/dev/null 2>&1; then
-            pkgs+=(pkg-config)
-          fi
-          if [[ "${{ steps.dav1d.outputs.cache-hit }}" != "true" ]]; then
-            for tool in meson ninja; do
-              command -v "$tool" >/dev/null 2>&1 || pkgs+=("$tool")
-            done
-          fi
-          if (( ${#pkgs[@]} > 0 )); then
-            brew install --quiet "${pkgs[@]}"
-          fi
-      - name: dav1d (the AV1 decoder, part of the executable)
-        if: steps.dav1d.outputs.cache-hit != 'true'
-        working-directory: ${{ github.workspace }}
-        run: bash scripts/build-dav1d.sh "$RUNNER_TEMP/dav1d"
-      - name: dav1d paths
-        run: |
-          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "SYSTEM_DEPS_DAV1D_LINK=static" >> "$GITHUB_ENV"
-      - name: Bundled libopus for macOS arm64
-        continue-on-error: true
-        run: |
-          mkdir -p "$RUNNER_TEMP/natives"
-          "$RELEASE" download "${{ needs.plan.outputs.helpers }}" natives-macos-arm64.tar.gz natives-macos-arm64.tar.gz
-          tar -xzf natives-macos-arm64.tar.gz -C "$RUNNER_TEMP/natives"
-          rm natives-macos-arm64.tar.gz
-      - name: The native Rust backend
-        run: cargo build --release --no-default-features --manifest-path phreox-backend/Cargo.toml
-      - name: Presence helper cache
-        id: presence-cache
-        uses: actions/cache@v4
-        with:
-          path: phreox/phreox-presence/target/release/phreox-presence
-          key: presence-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}-${{ hashFiles('phreox/phreox-presence/**') }}
-      - name: The presence helper
-        if: steps.presence-cache.outputs.cache-hit != 'true'
-        run: cargo build --release --manifest-path phreox-presence/Cargo.toml
-      - name: Watch-together helper cache
-        id: watchtogether-cache
-        uses: actions/cache@v4
-        with:
-          path: phreox/watchtogether/target/release/phreox-watchtogether
-          key: watchtogether-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.channel == 'dev' && 'dev' || 'rel' }}-${{ hashFiles('phreox/watchtogether/**') }}
-      - name: The helper for watching together
-        if: steps.watchtogether-cache.outputs.cache-hit != 'true'
-        run: cargo build --release --manifest-path watchtogether/Cargo.toml
-      - name: The app of the channel
-        working-directory: phreox/phreox-frontend
-        env:
-          PHREOX_CHANNEL: ${{ needs.plan.outputs.channel }}
-          PHREOX_VERSION: ${{ needs.plan.outputs.version }}
-          PHREOX_UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
-        run: cargo build --release -p phreox-app --no-default-features --features cpu-renderer
-      - name: Disk image
-        env:
-          PHREOX_FAST_DMG: ${{ needs.plan.outputs.channel == 'dev' && '1' || '0' }}
-        run: |
-          opus_args=()
-          if [[ -f "$RUNNER_TEMP/natives/macos-arm64/libopus.0.dylib" ]]; then
-            opus_args=(--opus "$RUNNER_TEMP/natives/macos-arm64/libopus.0.dylib")
-          fi
-          bash phreox-frontend/scripts/platform-package-macos.sh --channel "${{ needs.plan.outputs.channel }}" --version "${{ needs.plan.outputs.version }}" \
-            --binary phreox-frontend/target/release/phreox --backend-bin phreox-backend/target/release/phreox-backend "${opus_args[@]}" \
-            --presence phreox-presence/target/release/phreox-presence --watch watchtogether/target/release/phreox-watchtogether --games phreox-presence/detectable.json \
-            --icon phreox-frontend/crates/phreox-style/assets/phreox-logo-transparent.png --out "$RUNNER_TEMP/mac"
-      - name: Into the release
-        run: |
-          "$RELEASE" upload "${{ needs.plan.outputs.release }}" "$RUNNER_TEMP"/mac/phreox-*.dmg
-          "$RELEASE" refresh-checksums "${{ needs.plan.outputs.release }}"
-
-
   # The draft becomes the release as soon as the quick parts are in it. The checksums are written from the digests that GitHub made of the files, and a dev release replaces
   # the one before it. The Android and desktop jobs are not waited for: they add their files to the published release.
   publish:
@@ -896,7 +781,7 @@ jobs:
   # The end of the run: the second draft with the helpers goes, and the draft of a release that was not published goes too (when only a part of the apps is missing, the release
   # stays, as far as it is).
   finish:
-    needs: [plan, publish, desktop, android, desktop-win, desktop-mac]
+    needs: [plan, publish, desktop, android, desktop-win]
     if: ${{ always() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     env:

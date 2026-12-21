@@ -5,8 +5,9 @@
 # No artifacts: every build is a file of the draft release (natives-<os>-<arch>.tar.gz); the jobs that build the desktop apps,
 # the standalone backend, and the service take them from there, and the finish job removes the helper draft at the end.
 #
-#   - Linux and macOS are built on their own runners.
+#   - Linux builds on its own runners (x64 and arm64).
 #   - Windows is cross built on Linux with MinGW-w64; natives-check.yml loads opus.dll on a Windows runner with the real backend.
+#   - macOS builds its own libopus inside publish-mac.yml so Linux/Windows/release jobs never wait on a macos runner.
 #
 # Every build is checked by the fast C Opus probe (unix-smoke/opusprobe.c on Linux/macOS, windows-smoke/opusprobe.c in natives-check.yml).
 name: natives
@@ -50,7 +51,6 @@ jobs:
         include:
           - { os: ubuntu-latest, name: linux, arch: x64, opus: libopus.so.0 }
           - { os: ubuntu-24.04-arm, name: linux, arch: arm64, opus: libopus.so.0 }
-          - { os: macos-26, name: macos, arch: arm64, opus: libopus.0.dylib }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     continue-on-error: true

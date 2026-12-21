@@ -1,0 +1,237 @@
+# Builds the macOS desktop app (.dmg) and its bundled libopus separately from publish.yml so Linux, Windows, Android, and release
+# publishing never wait in a macOS runner queue.
+#
+# Triggered alongside publish.yml by Phreox/phreox's dispatch workflow (or run by hand from Actions > publish-mac > Run workflow).
+# Builds macOS libopus inline (one macOS runner slot per run, reusing the same natives-macos-arm64 cache key), waits for publish.yml
+# to publish the matching release tag, uploads the .dmg straight into that release, and refreshes SHA256SUMS.
+name: publish-mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or tag of Phreox/phreox to build (a tag like 1.2.3 makes a release, a branch a dev release)"
+        required: true
+        default: master
+      ref_type:
+        description: "Is it a branch or a tag (the workflow of Phreox/phreox says so; by hand it is worked out from the name)"
+        required: false
+        default: ""
+      sha:
+        description: "The commit to build (the workflow of Phreox/phreox gives it; by hand it is the one the ref points to)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# A newer push to the branch makes an older macOS run pointless: it would upload to a dev release that is replaced.
+concurrency:
+  group: publish-mac-${{ inputs.ref }}
+  cancel-in-progress: ${{ inputs.ref_type != 'tag' }}
+
+env:
+  RELEASES_REPO: Phreox/releases
+  NPM_CONFIG_FETCH_RETRIES: "6"
+  NPM_CONFIG_FETCH_RETRY_MINTIMEOUT: "5000"
+  NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT: "60000"
+  CARGO_NET_RETRY: "8"
+  RELEASE: ${{ github.workspace }}/scripts/release.sh
+
+jobs:
+  desktop-mac:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        shell: bash
+        working-directory: phreox
+    steps:
+      - uses: actions/checkout@v4
+      - id: what
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.SUBMODULES_TOKEN }}
+          REF: ${{ inputs.ref }}
+          REF_TYPE: ${{ inputs.ref_type }}
+          PAYLOAD_SHA: ${{ inputs.sha }}
+        run: |
+          ref="$REF"
+          type="$REF_TYPE"
+          sha="$PAYLOAD_SHA"
+          [[ -n "$sha" ]] || sha="$(gh api "repos/Phreox/phreox/commits/$ref" --jq .sha)"
+          [[ -n "$type" ]] || { [[ "$ref" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && type=tag || type=branch; }
+
+          if [[ "$type" == tag ]]; then
+            # Mirrors phreox/phreox-app/scripts/release-info.mjs without needing Node or a submodule checkout.
+            name="${ref#refs/tags/}"
+            core='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+            num='(0|[1-9][0-9]*)'
+            if [[ "$name" =~ ^${core}$ ]]; then
+              channel=release
+            elif [[ "$name" =~ ^${core}-(beta|pre|rc)\.${num}$ ]]; then
+              channel=beta
+            elif [[ "$name" =~ ^${core}-(alpha|pre\.alpha)\.${num}$ ]]; then
+              channel=alpha
+            elif [[ "$name" =~ ^${core}-dev\.[0-9a-f]{8}$ ]]; then
+              channel=dev
+            else
+              echo "::error::\"$ref\" is not a release tag. Use X.Y.Z, X.Y.Z-beta.N, -pre.N, -rc.N, -alpha.N or -pre.alpha.N."
+              exit 1
+            fi
+            tag="$name"
+            version="$name"
+          else
+            short="${sha:0:8}"
+            tag="1.0.0-dev.$short"
+            version="1.0.0-dev.$short"
+            channel=dev
+          fi
+
+          if [[ "$channel" == dev ]]; then
+            cache_key=dev
+            echo "CARGO_PROFILE_RELEASE_LTO=off" >> "$GITHUB_ENV"
+            echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256" >> "$GITHUB_ENV"
+            echo "PHREOX_FAST_DMG=1" >> "$GITHUB_ENV"
+          else
+            cache_key=rel
+            echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
+            echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+            echo "PHREOX_FAST_DMG=0" >> "$GITHUB_ENV"
+          fi
+
+          {
+            echo "sha=$sha"
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "channel=$channel"
+            echo "cache_key=$cache_key"
+          } | tee -a "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/source
+        with:
+          sha: ${{ steps.what.outputs.sha }}
+          token: ${{ secrets.SUBMODULES_TOKEN }}
+          submodules: phreox-backend phreox-frontend phreox-presence watchtogether
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          key: ${{ steps.what.outputs.cache_key }}
+          workspaces: |
+            phreox/phreox-backend
+            phreox/phreox-frontend
+      - name: Natives cache
+        id: natives-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/phreox-backend/target/natives/macos-arm64
+          key: natives-macos-arm64-${{ hashFiles('phreox/phreox-backend/native/**') }}
+      - name: Build libopus (macOS arm64)
+        if: steps.natives-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: bash phreox-backend/native/build-unix.sh macos arm64
+      - name: Gate, the built libopus loads and passes the probe
+        continue-on-error: true
+        run: |
+          dylib="phreox-backend/target/natives/macos-arm64/libopus.0.dylib"
+          if [[ ! -f "$dylib" ]]; then
+            exit 0
+          fi
+          cc -O2 phreox-backend/native/unix-smoke/opusprobe.c -o "$RUNNER_TEMP/opusprobe"
+          if ! "$RUNNER_TEMP/opusprobe" "$dylib"; then
+            echo "::warning::built macOS libopus failed opusprobe; packaging without bundled libopus"
+            rm -f "$dylib"
+          fi
+      - name: dav1d cache
+        id: dav1d
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dav1d
+          key: dav1d-macos-${{ hashFiles('scripts/build-dav1d.sh') }}
+      - name: Tools of the build
+        run: |
+          pkgs=()
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            pkgs+=(pkg-config)
+          fi
+          if [[ "${{ steps.dav1d.outputs.cache-hit }}" != "true" ]]; then
+            for tool in meson ninja; do
+              command -v "$tool" >/dev/null 2>&1 || pkgs+=("$tool")
+            done
+          fi
+          if (( ${#pkgs[@]} > 0 )); then
+            brew install --quiet "${pkgs[@]}"
+          fi
+      - name: dav1d (the AV1 decoder, part of the executable)
+        if: steps.dav1d.outputs.cache-hit != 'true'
+        working-directory: ${{ github.workspace }}
+        run: bash scripts/build-dav1d.sh "$RUNNER_TEMP/dav1d"
+      - name: dav1d paths
+        run: |
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "SYSTEM_DEPS_DAV1D_LINK=static" >> "$GITHUB_ENV"
+      - name: The native Rust backend
+        run: cargo build --release --no-default-features --manifest-path phreox-backend/Cargo.toml
+      - name: Presence helper cache
+        id: presence-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/phreox-presence/target/release/phreox-presence
+          key: presence-${{ runner.os }}-${{ runner.arch }}-${{ steps.what.outputs.cache_key }}-${{ hashFiles('phreox/phreox-presence/**') }}
+      - name: The presence helper
+        if: steps.presence-cache.outputs.cache-hit != 'true'
+        run: cargo build --release --manifest-path phreox-presence/Cargo.toml
+      - name: Watch-together helper cache
+        id: watchtogether-cache
+        uses: actions/cache@v4
+        with:
+          path: phreox/watchtogether/target/release/phreox-watchtogether
+          key: watchtogether-${{ runner.os }}-${{ runner.arch }}-${{ steps.what.outputs.cache_key }}-${{ hashFiles('phreox/watchtogether/**') }}
+      - name: The helper for watching together
+        if: steps.watchtogether-cache.outputs.cache-hit != 'true'
+        run: cargo build --release --manifest-path watchtogether/Cargo.toml
+      - name: The app of the channel
+        working-directory: phreox/phreox-frontend
+        env:
+          PHREOX_CHANNEL: ${{ steps.what.outputs.channel }}
+          PHREOX_VERSION: ${{ steps.what.outputs.version }}
+          PHREOX_UPDATE_TOKEN: ${{ secrets.UPDATE_TOKEN }}
+        run: cargo build --release -p phreox-app --no-default-features --features cpu-renderer
+      - name: Disk image
+        run: |
+          opus_args=()
+          if [[ -f "phreox-backend/target/natives/macos-arm64/libopus.0.dylib" ]]; then
+            opus_args=(--opus "phreox-backend/target/natives/macos-arm64/libopus.0.dylib")
+          fi
+          bash phreox-frontend/scripts/platform-package-macos.sh --channel "${{ steps.what.outputs.channel }}" --version "${{ steps.what.outputs.version }}" \
+            --binary phreox-frontend/target/release/phreox --backend-bin phreox-backend/target/release/phreox-backend "${opus_args[@]}" \
+            --presence phreox-presence/target/release/phreox-presence --watch watchtogether/target/release/phreox-watchtogether --games phreox-presence/detectable.json \
+            --icon phreox-frontend/crates/phreox-style/assets/phreox-logo-transparent.png --out "$RUNNER_TEMP/mac"
+      - name: Into the release
+        env:
+          TAG: ${{ steps.what.outputs.tag }}
+        run: |
+          release_id=""
+          for attempt in $(seq 1 90); do
+            release_id="$(gh api "repos/$RELEASES_REPO/releases/tags/$TAG" --jq 'select(.draft == false) | .id' 2>/dev/null || true)"
+            if [[ -n "$release_id" ]]; then
+              break
+            fi
+            echo "waiting for published release $TAG (attempt $attempt/90)"
+            sleep 20
+          done
+          if [[ -z "$release_id" ]]; then
+            echo "::error::Release $TAG was not published in time (did publish.yml fail?)"
+            exit 1
+          fi
+          "$RELEASE" upload "$release_id" "$RUNNER_TEMP"/mac/phreox-*.dmg
+          "$RELEASE" refresh-checksums "$release_id"
